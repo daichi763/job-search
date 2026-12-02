@@ -1690,10 +1690,11 @@ export const hitolinkAdapter = {
     if (type === 'rate') {
       return { type: 'rate', rate: val, amount: null, text: val != null ? `理論年収の${val}%` : '' }
     }
-    if (type === 'fixed') {
-      // 固定額。100未満なら万円表記とみなし×10000、それ以上は円とみなす
+    // 固定額は媒体の実データでは 'amount'（例 commission: 400000 = 40万円）。'fixed' も念のため受ける
+    if (type === 'fixed' || type === 'amount') {
+      // 固定額。1000未満なら万円表記とみなし×10000、それ以上は円とみなす
       const amount = val == null ? null : (val < 1000 ? val * 10000 : val)
-      return { type: 'fixed', rate: null, amount, text: val != null ? `固定 ${val}` : '' }
+      return { type: 'fixed', rate: null, amount, text: amount != null ? `一律${Math.round(amount / 10000 * 10) / 10}万円` : '' }
     }
     return { type: 'unknown', rate: null, amount: null, text: '' }
   },
