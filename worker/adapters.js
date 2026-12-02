@@ -449,7 +449,10 @@ export const circusAdapter = {
     const ages = raw.requiredAges || {}
     const requiredAgeMin = typeof ages.min === 'number' ? ages.min : null
     const requiredAgeMax = typeof ages.max === 'number' ? ages.max : null
-    const requiredGender = labelOf(REQUIRED_GENDERS, raw.requiredGender) // null=不問
+    // 性別の条件。circus の番号は 1=性別不問 / 2=男性限定 / 3=男性であれば尚良し / 4=女性限定 / 5=女性であれば尚良し
+    //   （circus の公開マスター /api/master/required-gender で確認）。「尚良し」は応募できるので不問扱い（kintone と同じ）
+    //   ※ 以前は 1 を「男性」と読んでいたため、circus の約8割が男性限定扱いになっていた
+    const requiredGender = ({ 2: '男性', 4: '女性' })[raw.requiredGender] || null
     const requiredEducation = labelOf(EDUCATION, raw.requiredEducation)  // null=不明
 
     // 成果報酬（紹介手数料）— circus APIの生データから柔軟に抽出。
@@ -482,6 +485,12 @@ export const circusAdapter = {
       positions: (Array.isArray(raw.positions) ? raw.positions : [])
         .map((c) => labelOf(POSITIONS, c)).filter(Boolean),
       careerStage: labelOf(CAREER_STAGES, raw.careerStage),
+      // 経験・国籍の条件（circus の番号: 1=OK / 2=NG。公開マスター required-occupation / required-industry / required-national）
+      experience: [
+        ({ 1: '職種未経験OK', 2: '職種未経験NG' })[raw.requiredOccupationExperience],
+        ({ 1: '業種未経験OK', 2: '業種未経験NG' })[raw.requiredIndustryExperience],
+        ({ 1: '外国籍OK' })[raw.requiredNational],
+      ].filter(Boolean),
       url: `${this.base}/search/${raw.id}`,
       isOpen: raw.open !== false,
       publishStartedAt: raw.publishStartedAt || null,
@@ -1968,7 +1977,14 @@ export const jobinsAdapter = {
         '',
       requiredAgeMin: typeof raw.age_min === 'number' ? raw.age_min : null,
       requiredAgeMax: typeof raw.age_max === 'number' ? raw.age_max : null,
-      requiredGender: raw.gender && raw.gender !== 'NA' ? raw.gender : null,
+      // 性別の条件（媒体の値は Male / Female / NA）。他の媒体と同じ「男性」「女性」にそろえる
+      requiredGender: ({ Male: '男性', Female: '女性' })[raw.gender] || null,
+      // 経験・国籍の条件（必要な経験年数が0年＝未経験OK）
+      experience: [
+        raw.minimum_job_experience === 0 || raw.minimum_job_experience === '0' ? '職種未経験OK' : null,
+        raw.minimum_industry_experience === 0 || raw.minimum_industry_experience === '0' ? '業種未経験OK' : null,
+        raw.nationality === '国籍不問' ? '外国籍OK' : null,
+      ].filter(Boolean),
       requiredEducation: raw.minimum_education_level || null,
       reward,
       requirements: raw.application_condition || '',

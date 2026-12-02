@@ -110,7 +110,9 @@ const server = http.createServer((req, res) => {
     if (!rateOk(who)) return send(res, 429, { error: { code: 'rate_limited', message: `1分あたり${RATE}回までです` } }, undefined, { ...cors, 'Retry-After': '60' })
     const t0 = performance.now()
     try {
-      const r = handleApiV1(db, url.pathname, url.searchParams)
+      // 範囲: 他のサービス向けのキー（public）には、エージェント向けの情報（紹介報酬・媒体の管理画面URL・元データ）を出さない
+      const scope = caller === 'open' ? 'public' : keyChecker.scopeOf(caller)
+      const r = handleApiV1(db, url.pathname, url.searchParams, { scope })
       const ms = Math.round(performance.now() - t0)
       if (r.csv != null) {
         return send(res, 200, r.csv, 'text/csv; charset=utf-8', {

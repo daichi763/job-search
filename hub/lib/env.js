@@ -66,6 +66,17 @@ export function config() {
       circus: int(e.HUB_CIRCUS_PAGE_SIZE, 200),
     },
     circusOrderBy: e.HUB_CIRCUS_ORDER_BY || 'publishStartedAt',
+    circusForceLogin: e.HUB_CIRCUS_FORCE_LOGIN === '1', // 1 のときだけ、使用中でも相手を追い出してログインする（既定は中止）
+    // 詳細の読み込み（毎晩、一覧の同期のあとに締め切り時刻まで少しずつ読む。ヒトリンク・ジョビンズ・circus）
+    details: {
+      enabled: (e.HUB_DETAILS ?? '1') !== '0',
+      concurrency: Math.min(5, Math.max(1, int(e.HUB_DETAIL_CONCURRENCY, 2))), // 1媒体あたり同時に読む数（媒体への負荷に注意）
+      delayMs: int(e.HUB_DETAIL_DELAY_MS, 150),        // 1件ごとの待機
+      refreshDays: int(e.HUB_DETAIL_REFRESH_DAYS, 30), // 内容が変わらなくても、この日数ごとに読み直す
+      maxConsecutiveFail: int(e.HUB_DETAIL_MAX_FAIL, 20), // 続けて失敗したら、その夜はやめる（止められた可能性）
+      maxFailPerJob: 3,                                  // 1求人で失敗がこの回数に達したら、一覧の内容が変わるまで読まない
+      maxPerRun: int(e.HUB_DETAIL_MAX, 0),             // 1回に読む上限（0=締め切りまで）
+    },
     // バックアップ
     backupDir: e.HUB_BACKUP_DIR || path.join(process.env.HOME || '/tmp', 'backups', 'hub'),
     backupKeep: int(e.HUB_BACKUP_KEEP, 3), // 何世代残すか

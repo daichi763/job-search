@@ -36,3 +36,10 @@ for (const r of db.prepare(`SELECT changed_fields FROM job_changes WHERE change_
 }
 t(Object.entries(fields).sort((a, b) => b[1] - a[1]).slice(0, 15).map(([項目, 件数]) => ({ 項目, 件数 })))
 db.close()
+
+// 詳細の読み込みの進み具合（掲載中の求人のうち）
+try {
+  const { detailProgress } = await import('../lib/detailsync.js')
+  console.log('\n■ 詳細の読み込み（掲載中の求人）')
+  console.table(detailProgress(db).map((r) => ({ 媒体: r.source, 掲載中: r.open, 詳細項目あり: r.with_details, 詳細を読んだ: r.fetched, 最新の内容で読んだ: r.fetched_current, 失敗中: r.failing })))
+} catch (e) { console.log(`（詳細の進み具合を表示できません: ${e.message}）`) }

@@ -12,12 +12,13 @@
 //     jobs_fts         … 全文検索の索引（2文字単位）
 //     job_changes      … 変更履歴（追加/更新/掲載終了/再掲載/削除）
 //     sync_runs        … 同期の実行記録（媒体ごと・1回ごと）
+//     job_details      … 詳細項目（4媒体共通・応募判断に関わるもの）と、詳細の元データ（gzip）
 // ============================================================
 import { DatabaseSync } from 'node:sqlite'
 import fs from 'node:fs'
 import path from 'node:path'
 
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -146,7 +147,30 @@ CREATE TABLE IF NOT EXISTS sync_runs (
   duration_sec   INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_runs_source ON sync_runs(source, started_at);
+
+-- 詳細項目（lib/details.js）。一覧の元データ＋詳細の元データから作る
+CREATE TABLE IF NOT EXISTS job_details (
+  job_id            INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+  details_json      TEXT,     -- 共通の詳細項目（APIで返すもの）
+  details_hash      TEXT,
+  detail_gz         BLOB,     -- 詳細の元データ（gzip。個人の情報は除いて保存）
+  detail_fetched_at TEXT,     -- 詳細を読んだ日時（NULL=まだ読んでいない）
+  detail_for_hash   TEXT,     -- 詳細を読んだときの jobs.content_hash（一覧の内容が変わったら読み直す）
+  raw_hash_used     TEXT,     -- details_json を作ったときの一覧の元データ（job_raw.raw_hash）。変わったら作り直す
+  fail_count        INTEGER NOT NULL DEFAULT 0,
+  fail_hash         TEXT,     -- 失敗したときの jobs.content_hash（一覧の内容が変わったら、また読みに行く）
+  last_error        TEXT,
+  updated_at        TEXT
+);
 `
+
+// 既存のDBに後から足した列（CREATE TABLE IF NOT EXISTS では増えないため）
+function migrate(db) {
+  const cols = new Set(db.prepare(`PRAGMA table_info(sync_runs)`).all().map((c) => c.name))
+  for (const c of ['details_fetched', 'details_failed', 'details_changed']) {
+    if (!cols.has(c)) db.exec(`ALTER TABLE sync_runs ADD COLUMN ${c} INTEGER DEFAULT 0`)
+  }
+}
 
 export function openDb(dbPath, { readonly = false } = {}) {
   if (!readonly) fs.mkdirSync(path.dirname(dbPath), { recursive: true })
@@ -157,6 +181,7 @@ export function openDb(dbPath, { readonly = false } = {}) {
     db.exec('PRAGMA synchronous = NORMAL')
     db.exec('PRAGMA foreign_keys = ON')
     db.exec(SCHEMA)
+    migrate(db)
     db.prepare(`INSERT INTO meta(key,value) VALUES('schema_version',?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(String(SCHEMA_VERSION))
   }

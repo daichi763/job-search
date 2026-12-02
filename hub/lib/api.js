@@ -15,9 +15,14 @@
 //   GET /api/v1/jobs.csv          検索結果のCSVダウンロード（Excelで開ける）
 //   GET /api/v1/jobs/bulk         IDを指定して詳細をまとめて取得（最大100件）
 //   GET /api/v1/export            全件の取り込み用（カーソルで順番に全件を読む）
+//
+//   APIキーの範囲（scope）
+//     public   … 他のサービス向け（既定）。エージェント向けの情報（紹介報酬・媒体の管理画面URL・元データ）は出さない
+//     internal … 社内用。すべて出す
 // ============================================================
 import { searchJobs, jobUrl } from './search.js'
 import { FEATURES } from './features.js'
+import { DETAIL_FIELDS } from './details.js'
 
 export const SOURCES = ['circus', 'hitolink', 'jobins', 'kintone']
 const SOURCE_LABELS = { circus: 'circus', hitolink: 'ヒトリンク', jobins: 'ジョビンズ', kintone: '自社DB（kintone）' }
@@ -26,6 +31,15 @@ const STATUSES = ['open', 'closed', 'all']
 const CHANGE_TYPES = ['added', 'updated', 'closed', 'reopened', 'deleted']
 export const MAX_PER_PAGE = 100
 export const MAX_OFFSET = 10000 // これより深いページは条件を絞ってもらう（深いページほど遅いため）
+
+// public の範囲では出さない項目（エージェント向けの情報）
+const AGENT_ONLY = ['reward', 'url', 'raw', 'raw_fetched_at']
+const AGENT_ONLY_FIELDS = new Set(['reward_type', 'reward_rate', 'reward_amount', 'reward_text', 'url'])
+export function forScope(obj, scope) {
+  if (scope === 'internal' || !obj) return obj
+  for (const k of AGENT_ONLY) delete obj[k]
+  return obj
+}
 
 class BadRequest extends Error {}
 const bad = (m) => { throw new BadRequest(m) }
@@ -95,6 +109,18 @@ function getByKey(db, key) {
   return j
 }
 
+// 共通の詳細項目（lib/details.js）。まだ無い求人は全項目 null
+const EMPTY_DETAILS = Object.fromEntries(DETAIL_FIELDS.map(([k]) => [k, null]))
+function detailsOf(db, jobId) {
+  const d = db.prepare(`SELECT details_json, detail_fetched_at, updated_at FROM job_details WHERE job_id=?`).get(jobId)
+  const det = d ? parseJson(d.details_json, null) : null
+  return {
+    details: { ...EMPTY_DETAILS, ...(det || {}) },
+    details_updated_at: det ? d.updated_at ?? null : null,
+    detail_fetched_at: d?.detail_fetched_at ?? null,
+  }
+}
+
 export function jobDetail(db, j, { includeRaw = false } = {}) {
   const t = db.prepare(`SELECT description, requirements, benefits FROM job_texts WHERE job_id=?`).get(j.id) || {}
   const prefs = db.prepare(`SELECT prefecture FROM job_prefectures WHERE job_id=? ORDER BY prefecture`).all(j.id).map((x) => x.prefecture)
@@ -112,7 +138,10 @@ export function jobDetail(db, j, { includeRaw = false } = {}) {
     requirements: t.requirements ?? null,
     benefits: t.benefits ?? null,
     version: j.version,
+    ...detailsOf(db, j.id),
   }
+  // 一覧に業種が無い媒体（ヒトリンク・ジョビンズ）は、詳細の業種で補う
+  if (!out.industry && out.details?.industry) out.industry = out.details.industry
   if (includeRaw) {
     const r = db.prepare(`SELECT raw_json, detail_json, fetched_at FROM job_raw WHERE job_id=?`).get(j.id) || {}
     out.raw = parseJson(r.raw_json, null)
@@ -126,7 +155,8 @@ function dataUpdatedAt(db) {
 }
 
 // ---- 各API ----
-function buildQuery(p, { perPage, offset }) {
+function buildQuery(p, { perPage, offset }, scope = 'internal') {
+  if (scope !== 'internal' && p.get('reward_type')) bad('reward_type はこのAPIキーでは使えません')
   const sources = list(p.get('source'))
   for (const s of sources) if (!SOURCES.includes(s)) bad(`source は ${SOURCES.join(' / ')} で指定してください`)
   const feats = list(p.get('features'))
@@ -154,24 +184,24 @@ function buildQuery(p, { perPage, offset }) {
   }
 }
 
-function apiJobs(db, p) {
+function apiJobs(db, p, scope) {
   const perPage = intParam(p, 'per_page', { min: 1, max: MAX_PER_PAGE }) ?? 20
   const page = intParam(p, 'page', { min: 1 }) ?? 1
   const offset = (page - 1) * perPage
   if (offset > MAX_OFFSET) bad(`${MAX_OFFSET}件目より後は取得できません。条件を絞ってください`)
-  const q = buildQuery(p, { perPage, offset })
+  const q = buildQuery(p, { perPage, offset }, scope)
   const r = searchJobs(db, q)
   const detail = p.get('fields') === 'full'
   return {
-    data: r.jobs.map((j) => (detail ? jobDetail(db, j) : jobSummary(j))),
+    data: r.jobs.map((j) => forScope(detail ? jobDetail(db, j) : jobSummary(j), scope)),
     meta: { total: r.total, page, per_page: perPage, total_pages: Math.ceil(r.total / perPage), data_updated_at: dataUpdatedAt(db) },
   }
 }
 
-function apiJob(db, key, p) {
+function apiJob(db, key, p, scope) {
   const j = getByKey(db, decodeURIComponent(key))
   if (!j) return { status: 404, body: { error: { code: 'not_found', message: '求人が見つかりません（削除済みの可能性があります）' } } }
-  return { data: jobDetail(db, j, { includeRaw: p.get('include') === 'raw' }) }
+  return { data: forScope(jobDetail(db, j, { includeRaw: scope === 'internal' && p.get('include') === 'raw' }), scope) }
 }
 
 function apiSources(db) {
@@ -200,7 +230,7 @@ function apiPrefectures(db, p) {
   }
 }
 
-function apiChanges(db, p) {
+function apiChanges(db, p, scope) {
   const since = isoParam(p, 'since') ?? new Date(Date.now() - 86400000).toISOString()
   const limit = intParam(p, 'limit', { min: 1, max: 1000 }) ?? 100
   const afterId = intParam(p, 'after_id', { min: 0 }) ?? 0
@@ -216,7 +246,8 @@ function apiChanges(db, p) {
   const more = rows.length > limit
   const data = rows.slice(0, limit).map((r) => ({
     change_id: r.id, id: `${r.source}:${r.source_job_id}`, source: r.source, type: r.change_type,
-    changed_fields: parseJson(r.changed_fields, null), changed_at: r.changed_at,
+    changed_fields: scope === 'internal' ? parseJson(r.changed_fields, null) : (parseJson(r.changed_fields, null)?.filter((f) => !AGENT_ONLY_FIELDS.has(f)) ?? null),
+    changed_at: r.changed_at,
   }))
   return { data, meta: { has_more: more, next_after_id: more ? data[data.length - 1].change_id : null } }
 }
@@ -245,15 +276,15 @@ function apiFacets(db) {
 // ---- 他サービスへの取り込み用 ----
 // IDを指定して詳細をまとめて取得（変更履歴で知った求人の最新内容を取るときなど）
 export const MAX_BULK = 100
-function apiJobsBulk(db, p) {
+function apiJobsBulk(db, p, scope) {
   const ids = [...new Set(list(p.get('ids')))]
   if (!ids.length) bad('ids に求人ID（例: circus:1,jobins:2）を指定してください')
   if (ids.length > MAX_BULK) bad(`ids は一度に${MAX_BULK}件までです`)
-  const includeRaw = p.get('include') === 'raw'
+  const includeRaw = scope === 'internal' && p.get('include') === 'raw'
   const data = [], notFound = []
   for (const k of ids) {
     const j = getByKey(db, k)
-    if (j) data.push(jobDetail(db, j, { includeRaw })); else notFound.push(k)
+    if (j) data.push(forScope(jobDetail(db, j, { includeRaw }), scope)); else notFound.push(k)
   }
   return { data, meta: { requested: ids.length, found: data.length, not_found: notFound, data_updated_at: dataUpdatedAt(db) } }
 }
@@ -270,8 +301,8 @@ function decCursor(c) {
   if (!m) bad('cursor が正しくありません（前回の meta.next_cursor をそのまま渡してください）')
   return Number(m[1])
 }
-function apiExport(db, p) {
-  const includeRaw = p.get('include') === 'raw'
+function apiExport(db, p, scope) {
+  const includeRaw = scope === 'internal' && p.get('include') === 'raw'
   const mode = includeRaw ? 'raw' : p.get('fields') === 'full' ? 'full' : 'summary'
   const limit = intParam(p, 'limit', { min: 1, max: EXPORT_LIMITS[mode] }) ?? Math.min(500, EXPORT_LIMITS[mode])
   const after = decCursor(p.get('cursor'))
@@ -292,7 +323,7 @@ function apiExport(db, p) {
   const data = page.map((j) => {
     j.features = j.features_csv ? j.features_csv.split(',') : []; delete j.features_csv
     if (j.source === 'jobins') j.url = jobUrl(j.source, j.url, rawSt.get(j.id)?.raw_json)
-    return mode === 'summary' ? jobSummary(j) : jobDetail(db, j, { includeRaw })
+    return forScope(mode === 'summary' ? jobSummary(j) : jobDetail(db, j, { includeRaw }), scope)
   })
   const meta = { count: data.length, has_more: more, next_cursor: more ? encCursor(page[page.length - 1].id) : null, data_updated_at: dataUpdatedAt(db) }
   // 総件数は最初のページだけ返す（進み具合の表示用。毎回数えると遅いため）
@@ -310,17 +341,20 @@ const CSV_COLUMNS = [
   ['働き方', (j) => (j.features || []).map((f) => FEATURES[f] || f).join(' / ')],
   ['成果報酬', (j) => j.reward.type === 'rate' && j.reward.rate != null ? `${j.reward.rate}%` : j.reward.type === 'fixed' && j.reward.amount != null ? `${j.reward.amount}万円` : (j.reward.text || '')],
   ['残業', (j) => j.overtime], ['休日', (j) => j.holiday], ['仕事内容', (j) => j.description], ['応募条件', (j) => j.requirements],
+  ...DETAIL_FIELDS.filter(([k]) => k !== 'industry').map(([k, label]) => [`詳細:${label}`, (j) => j.details?.[k]]),
   ['媒体URL', (j) => j.url], ['媒体での最終更新', (j) => j.source_updated_at], ['取り込み日時', (j) => j.first_seen_at],
 ]
+const CSV_AGENT_ONLY = new Set(['成果報酬', '媒体URL'])
 const csvCell = (v) => {
   if (v == null) return ''
   let s = String(v).replace(/\r\n?/g, '\n')
   if (/^[=+\-@\t]/.test(s)) s = "'" + s // Excel の数式として実行されるのを防ぐ
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
-function apiJobsCsv(db, p) {
+function apiJobsCsv(db, p, scope) {
+  const cols = scope === 'internal' ? CSV_COLUMNS : CSV_COLUMNS.filter(([h]) => !CSV_AGENT_ONLY.has(h))
   const limit = intParam(p, 'limit', { min: 1, max: MAX_CSV }) ?? 1000
-  const q = buildQuery(p, { perPage: limit, offset: 0 })
+  const q = buildQuery(p, { perPage: limit, offset: 0 }, scope)
   // ID 指定（ids=circus:1,jobins:2）があればその求人だけ（画面で選んだ求人のダウンロード用）
   const ids = list(p.get('ids')).slice(0, MAX_CSV)
   let rows
@@ -334,28 +368,30 @@ function apiJobsCsv(db, p) {
       if (r.jobs.length < MAX_PER_PAGE) break
     }
   }
-  const lines = [CSV_COLUMNS.map((c) => c[0]).join(',')]
+  const lines = [cols.map((c) => c[0]).join(',')]
   for (const row of rows) {
     const j = jobDetail(db, row)
-    lines.push(CSV_COLUMNS.map(([, f]) => csvCell(f(j))).join(','))
+    lines.push(cols.map(([, f]) => csvCell(f(j))).join(','))
   }
   const d = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 16).replace(/[-:T]/g, '')
   return { status: 200, csv: '\uFEFF' + lines.join('\r\n') + '\r\n', filename: `jobs_${d}.csv` }
 }
 
 // ルーティング。戻り値: { status, body } または { status, csv, filename }
-export function handleApiV1(db, pathname, params) {
+//   opt.scope: 'public'（他のサービス向け）/ 'internal'（社内用）。サーバーはキーごとに必ず指定する
+export function handleApiV1(db, pathname, params, { scope = 'internal' } = {}) {
+  scope = scope === 'internal' ? 'internal' : 'public'
   try {
     let r
-    if (pathname === '/api/v1/jobs') r = apiJobs(db, params)
-    else if (pathname === '/api/v1/jobs/bulk') r = apiJobsBulk(db, params)
-    else if (pathname === '/api/v1/export') r = apiExport(db, params)
-    else if (pathname.startsWith('/api/v1/jobs/')) r = apiJob(db, pathname.slice('/api/v1/jobs/'.length), params)
+    if (pathname === '/api/v1/jobs') r = apiJobs(db, params, scope)
+    else if (pathname === '/api/v1/jobs/bulk') r = apiJobsBulk(db, params, scope)
+    else if (pathname === '/api/v1/export') r = apiExport(db, params, scope)
+    else if (pathname === '/api/v1/jobs.csv') return apiJobsCsv(db, params, scope)
+    else if (pathname.startsWith('/api/v1/jobs/')) r = apiJob(db, pathname.slice('/api/v1/jobs/'.length), params, scope)
     else if (pathname === '/api/v1/sources') r = apiSources(db)
     else if (pathname === '/api/v1/prefectures') r = apiPrefectures(db, params)
-    else if (pathname === '/api/v1/changes') r = apiChanges(db, params)
+    else if (pathname === '/api/v1/changes') r = apiChanges(db, params, scope)
     else if (pathname === '/api/v1/facets') r = apiFacets(db)
-    else if (pathname === '/api/v1/jobs.csv') return apiJobsCsv(db, params)
     else return { status: 404, body: { error: { code: 'not_found', message: 'このAPIはありません' } } }
     return r.status ? r : { status: 200, body: r }
   } catch (e) {

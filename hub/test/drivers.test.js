@@ -54,7 +54,7 @@ test('ジョビンズ・circus も同じ読み方で全件を読む / 時間切�
   const f = fakeHitolink(250)
   const fake = { jobins: f.hitolink, circus: { ...f.hitolink, logout: async () => {} } }
   const db = openDb(':memory:')
-  const c2 = { ...cfg, pageSize: { jobins: 100, circus: 100 }, circusOrderBy: 'publishStartedAt' }
+  const c2 = { ...cfg, pageSize: { jobins: 100, circus: 100 }, circusOrderBy: 'publishStartedAt', circusForceLogin: true }
   const s1 = new SyncSession(db, { source: 'jobins', runId: 1, cfg: c2 })
   const o1 = await jobins.run({ cfg: c2, env: {}, browser: fakeBrowser, log: () => {}, shouldStop: () => false, session: s1, adapters: fake, onPage: (x) => s1.ingest(x) })
   assert.equal(s1.stats.fetched, 250); assert.equal(o1.complete, true)

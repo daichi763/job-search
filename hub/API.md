@@ -318,3 +318,25 @@ const { data, meta } = await res.json()
 - 従来の `hub/.env` の `HUB_API_KEYS=キー1,キー2` も引き続き使える
 - 回数制限: `HUB_API_RATE=300`（1分あたり・キーごと）
 - ブラウザから直接呼ぶ場合の許可元: `HUB_API_CORS_ORIGIN=https://other-app.example.com`（既定は `*`）。キーがブラウザに見えてしまうので、**通常は相手サービスのサーバーから呼ぶ**
+
+## 詳細項目（details）とAPIキーの範囲（2026-12 追加）
+
+### details
+`/api/v1/jobs/{id}`・`/api/v1/jobs/bulk`・`/api/v1/export?fields=full`・`/api/v1/jobs?fields=full` に、4媒体共通の詳細項目 `details` が入ります（CSV にも「詳細:〜」列）。
+求職者の応募判断に関わる項目だけです：業種・年間休日・休日休暇・勤務時間・残業・想定月給（下限/上限・万円）・給与の詳細・賞与・福利厚生・勤務地の詳細・転勤・受動喫煙対策・選考の流れ・従業員数・資本金・設立・上場区分・本社所在地・事業内容。
+
+- kintone は最初から揃っています。ヒトリンク・ジョビンズ・circus は毎晩の同期のあと（締め切り 05:00 まで）に少しずつ詳細を読むため、全件が揃うまで数晩かかります。まだ読んでいない求人は一覧から分かる項目だけが入り、残りは `null` です。
+- `detail_fetched_at`（詳細を読んだ日時）と `details_updated_at`（共通項目が変わった日時）も返します。
+
+### APIキーの範囲（scope）
+| 範囲 | 対象 | 出さない項目 |
+|---|---|---|
+| `public`（既定） | 他のサービス | `reward`（紹介報酬）・`url`（媒体の管理画面）・`raw`（元データ）・`reward_type` の絞り込み・CSV の成果報酬/媒体URL列 |
+| `internal` | 社内用 | なし（すべて出す） |
+
+```
+node hub/bin/api-key.js add --name="転職サービスA"                 # public
+node hub/bin/api-key.js add --name="社内ツール" --scope=internal
+```
+これまでに発行したキーは `public` 扱いです。`hub/.env` の `HUB_API_KEYS`（このアプリ自身が使うキー）は `internal` 扱いです。
+見送り理由・面接のコツ・返金規定・手数料などのエージェント向けの情報は、どの範囲でも `details` には入りません。

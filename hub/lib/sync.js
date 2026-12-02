@@ -7,6 +7,7 @@ import { openDb, nowIso } from './db.js'
 import { SyncSession, purge } from './engine.js'
 import { DRIVERS } from './drivers.js'
 import { config, loadEnv, workerRequire } from './env.js'
+import { DETAIL_SOURCES, fetchDetails, rebuildDetails } from './detailsync.js'
 
 // 「HH:MM」→ 開始時刻以降で最初に来るその時刻
 export function nextDeadline(hhmm, from = new Date()) {
@@ -82,19 +83,35 @@ export async function runSync({ sources, trigger = 'manual', deadline, pageRange
       const runId = Number(db.prepare(`INSERT INTO sync_runs(source, trigger, status, started_at) VALUES (?,?, 'running', ?)`)
         .run(source, pageRange ? `range:p${pageRange[0]}-${pageRange[1]}` : trigger, nowIso()).lastInsertRowid)
       const session = new SyncSession(db, { source, runId, cfg, authoritative: drv.authoritative, log: slog })
-      let out = null, err = null
+      let out = null, err = null, recorded = null
+      // 一覧の結果を確定して記録する（詳細を読む前に。掲載終了になった求人の詳細を読まないため）
+      const record = (o, e) => {
+        if (recorded) return recorded
+        const fin = session.finalize({
+          complete: !e && o?.complete,
+          remoteTotal: o?.remoteTotal,
+          reason: e ? `エラー: ${e.message}` : o?.reason,
+          partialRead: !!pageRange,
+        })
+        recorded = { fin, o, e }
+        return recorded
+      }
+      // 詳細の読み込み（一覧を読み終えたあと、同じログインのまま締め切り時刻まで）
+      const wantDetails = cfg.details.enabled && !pageRange && DETAIL_SOURCES.includes(source)
+      const afterList = wantDetails ? async (o, h) => {
+        record(o, null)
+        if (shouldStop()) { slog('詳細: 締め切り時刻を過ぎたため読みません'); return null }
+        return await fetchDetails(db, { source, cfg, h, shouldStop, log: slog, runId })
+      } : undefined
       try {
-        out = await drv.run({ cfg, env, browser, log: slog, shouldStop, session, pageRange, onPage: (items) => session.ingest(items) })
+        out = await drv.run({ cfg, env, browser, log: slog, shouldStop, session, pageRange, afterList, onPage: (items) => session.ingest(items) })
       } catch (e) {
         err = e
         slog(`エラー: ${e.message}`)
       }
-      const fin = session.finalize({
-        complete: !err && out?.complete,
-        remoteTotal: out?.remoteTotal,
-        reason: err ? `エラー: ${err.message}` : out?.reason,
-        partialRead: !!pageRange,
-      })
+      // 一覧を読み終えたあと（詳細の読み込み中）にエラーになっても、一覧の結果はすでに確定済み
+      const { fin } = record(out, err)
+      if (recorded.o && !out) { out = recorded.o; err = null }
       const st = session.stats
       const status = err ? (st.fetched ? 'partial' : 'error') : (fin.complete ? 'done' : 'partial')
       db.prepare(`UPDATE sync_runs SET status=?, finished_at=?, remote_total=?, fetched=?, pages_ok=?, pages_failed=?,
@@ -104,6 +121,7 @@ export async function runSync({ sources, trigger = 'manual', deadline, pageRange
           st.added, st.updated, st.refreshed, st.unchanged, st.reopened, fin.missing, fin.closed, fin.complete ? 1 : 0,
           fin.note, err ? String(err.message).slice(0, 500) : null, Math.round((Date.now() - t0) / 1000), runId)
       results[source] = { status, remoteTotal: out?.remoteTotal ?? null, ...st, missing: fin.missing, closed: fin.closed, note: fin.note, error: err?.message }
+      if (out?.details) results[source].details = out.details
       if (out?.pagesRecovered) slog(`取り直しで回復したページ: ${out.pagesRecovered}`)
       if (pageRange) {
         const n = db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE source=? AND status='open'`).get(source).n
@@ -112,6 +130,10 @@ export async function runSync({ sources, trigger = 'manual', deadline, pageRange
       slog(`${status}: 取得${st.fetched} 追加${st.added} 更新${st.updated} 軽更新${st.refreshed} 変化なし${st.unchanged} 再掲載${st.reopened} 一覧に無し${fin.missing} 掲載終了${fin.closed}${fin.note ? ' / ' + fin.note : ''}`)
     }))
 
+    // 共通の詳細項目を、保存済みの元データから作り直す（一覧の元データが変わった求人だけ。kintone はこれで揃う）
+    if (cfg.details.enabled && !pageRange) {
+      try { rebuildDetails(db, { log }) } catch (e) { log(`詳細項目の作り直しでエラー: ${e.message}`) }
+    }
     const deleted = purge(db, cfg)
     const delTotal = Object.values(deleted).reduce((a, b) => a + b, 0)
     if (delTotal) log(`掲載終了から${cfg.deleteAfterHours}時間を過ぎた求人を削除: ${JSON.stringify(deleted)}`)

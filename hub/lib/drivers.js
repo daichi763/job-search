@@ -204,7 +204,7 @@ async function pagedRun(ctx, { a, size, fetchPage, relogin }) {
 }
 
 // ブラウザの用意（ジョビンズは不正アクセス対策で Windows の Chrome に見せる必要がある＝既存 worker と同じ設定）
-async function newContext(browser, source) {
+export async function newContext(browser, source) {
   const opts = { viewport: { width: 1400, height: 1000 } }
   if (source === 'jobins') {
     opts.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
@@ -219,32 +219,74 @@ async function newContext(browser, source) {
   return context
 }
 
-// ログイン → 認証情報の取得 → 全件読み込み、の共通の流れ
+// circus のログイン（ほかの人が使用中なら、追い出さずに中止する）
+//   circus は同時ログインが1人まで。既存の adapters.login は「ログインする」を押して相手を追い出してしまうため、
+//   ハブでは使用中の表示が出たら中止する（HUB_CIRCUS_FORCE_LOGIN=1 のときだけ従来どおり追い出す）
+export async function circusLoginSafe(a, page, env) {
+  const loginUrl = env.CIRCUS_LOGIN_URL || 'https://circus-job.com/login'
+  await page.goto(loginUrl, { waitUntil: 'networkidle', timeout: 45000 })
+  await page.waitForTimeout(1500)
+  if (!(await page.$('input[name="email"]'))) {
+    await a.logout(page)
+    await page.goto(loginUrl, { waitUntil: 'networkidle', timeout: 45000 })
+    await page.waitForTimeout(1500)
+  }
+  await page.waitForSelector('input[name="email"]', { timeout: 20000 })
+  await page.fill('input[name="email"]', env.CIRCUS_ID)
+  await page.fill('input[name="password"]', env.CIRCUS_PW)
+  await page.click('button[type="submit"]')
+  await page.waitForTimeout(3000)
+  const body = await page.innerText('body').catch(() => '')
+  if (body.includes('現在使用中') || body.includes('本当にログイン')) {
+    const e = new Error('circus はほかの人が使用中のため中止しました（追い出さないため）')
+    e.inUse = true
+    throw e
+  }
+  if (page.url().includes('/login') && (await page.$('input[name="password"]'))) throw new Error('circusログイン失敗（認証情報を確認）')
+}
+
+// ログイン → 認証情報の取得 → 全件読み込み →（あれば）詳細の読み込み、の共通の流れ
+//   ctx.afterList(listResult, h) … 一覧を読み終えたあと、同じログインのまま呼ぶ（詳細の読み込み用）
+//     h = { a, page, getToken, relogin }。circus は同時ログインが1人までなので、入り直さずに同じ画面で続ける
+//   circus は使い終わったらすぐログアウトする（ほかの人が使えるように）
 async function browserRun(ctx, source, { size, makeFetch, useLogout = false }) {
   const a = (ctx.adapters || await loadAdapters())[source]
   const { env, browser, log } = ctx
   const context = await newContext(browser, source)
+  const login = (source === 'circus' && !ctx.cfg.circusForceLogin) ? (p) => circusLoginSafe(a, p, env) : (p) => a.login(p, env)
   try {
     const page = await context.newPage()
     log('ログイン中…')
-    await a.login(page, env)
+    await login(page)
     let token
     try {
       token = await a.getAuthToken(page)
     } catch (e) {
       if (!useLogout || typeof a.logout !== 'function') throw e
       log(`認証情報の取得に失敗、ログアウトして入り直します: ${e.message}`)
-      await a.logout(page); await a.login(page, env); token = await a.getAuthToken(page)
+      await a.logout(page); await login(page); token = await a.getAuthToken(page)
     }
     const relogin = async () => {
       log('再ログインします')
       if (useLogout && typeof a.logout === 'function') await a.logout(page)
-      await a.login(page, env)
+      await login(page)
       token = await a.getAuthToken(page)
     }
     const fetchPage = withTimeout(ctx.cfg.requestTimeoutMs, makeFetch({ a, page, getToken: () => token }), '媒体')
-    return await pagedRun(ctx, { a, size, fetchPage, relogin })
+    const out = await pagedRun(ctx, { a, size, fetchPage, relogin })
+    if (typeof ctx.afterList === 'function') {
+      try {
+        out.details = await ctx.afterList(out, { a, page, getToken: () => token, relogin })
+      } catch (e) {
+        log(`詳細の読み込みでエラー: ${e.message}`)
+        out.details = { error: e.message }
+      }
+    }
+    return out
   } finally {
+    if (useLogout && typeof a.logout === 'function') {
+      try { const p = context.pages()[0]; if (p) await a.logout(p) } catch {}
+    }
     await context.close().catch(() => {})
   }
 }
