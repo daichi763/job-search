@@ -13,6 +13,8 @@
 //   GET /api/v1/changes           変更履歴（追加・更新・掲載終了・削除）
 //   GET /api/v1/facets            絞り込みの選択肢（職種・雇用形態・働き方の特徴）
 //   GET /api/v1/jobs.csv          検索結果のCSVダウンロード（Excelで開ける）
+//   GET /api/v1/jobs/bulk         IDを指定して詳細をまとめて取得（最大100件）
+//   GET /api/v1/export            全件の取り込み用（カーソルで順番に全件を読む）
 // ============================================================
 import { searchJobs, jobUrl } from './search.js'
 import { FEATURES } from './features.js'
@@ -240,6 +242,64 @@ function apiFacets(db) {
   }
 }
 
+// ---- 他サービスへの取り込み用 ----
+// IDを指定して詳細をまとめて取得（変更履歴で知った求人の最新内容を取るときなど）
+export const MAX_BULK = 100
+function apiJobsBulk(db, p) {
+  const ids = [...new Set(list(p.get('ids')))]
+  if (!ids.length) bad('ids に求人ID（例: circus:1,jobins:2）を指定してください')
+  if (ids.length > MAX_BULK) bad(`ids は一度に${MAX_BULK}件までです`)
+  const includeRaw = p.get('include') === 'raw'
+  const data = [], notFound = []
+  for (const k of ids) {
+    const j = getByKey(db, k)
+    if (j) data.push(jobDetail(db, j, { includeRaw })); else notFound.push(k)
+  }
+  return { data, meta: { requested: ids.length, found: data.length, not_found: notFound, data_updated_at: dataUpdatedAt(db) } }
+}
+
+// 全件の取り込み用。内部の連番の順に読み、続きは next_cursor で取る（途中で求人が増減しても漏れ・重複が出ない）
+//   fields=summary（既定）/ full（仕事内容などを含む）/ include=raw（元データも）
+export const EXPORT_LIMITS = { summary: 1000, full: 500, raw: 200 }
+const encCursor = (id) => Buffer.from(`v1:${id}`).toString('base64url')
+function decCursor(c) {
+  if (!c) return 0
+  let s = ''
+  try { s = Buffer.from(String(c), 'base64url').toString('utf8') } catch {}
+  const m = s.match(/^v1:(\d+)$/)
+  if (!m) bad('cursor が正しくありません（前回の meta.next_cursor をそのまま渡してください）')
+  return Number(m[1])
+}
+function apiExport(db, p) {
+  const includeRaw = p.get('include') === 'raw'
+  const mode = includeRaw ? 'raw' : p.get('fields') === 'full' ? 'full' : 'summary'
+  const limit = intParam(p, 'limit', { min: 1, max: EXPORT_LIMITS[mode] }) ?? Math.min(500, EXPORT_LIMITS[mode])
+  const after = decCursor(p.get('cursor'))
+  const status = enumParam(p, 'status', STATUSES, 'open')
+  const sources = list(p.get('source'))
+  for (const s of sources) if (!SOURCES.includes(s)) bad(`source は ${SOURCES.join(' / ')} で指定してください`)
+  const since = isoParam(p, 'changed_since')
+  const where = ['j.id > ?'], args = [after]
+  if (status !== 'all') { where.push('j.status = ?'); args.push(status) }
+  if (sources.length) { where.push(`j.source IN (${sources.map(() => '?').join(',')})`); args.push(...sources) }
+  if (since) { where.push('j.last_changed_at >= ?'); args.push(since) }
+  const w = where.join(' AND ')
+  const rows = db.prepare(`SELECT j.*, (SELECT group_concat(feature) FROM job_features f WHERE f.job_id=j.id) AS features_csv
+                           FROM jobs j WHERE ${w} ORDER BY j.id LIMIT ?`).all(...args, limit + 1)
+  const more = rows.length > limit
+  const page = rows.slice(0, limit)
+  const rawSt = db.prepare(`SELECT raw_json FROM job_raw WHERE job_id=?`)
+  const data = page.map((j) => {
+    j.features = j.features_csv ? j.features_csv.split(',') : []; delete j.features_csv
+    if (j.source === 'jobins') j.url = jobUrl(j.source, j.url, rawSt.get(j.id)?.raw_json)
+    return mode === 'summary' ? jobSummary(j) : jobDetail(db, j, { includeRaw })
+  })
+  const meta = { count: data.length, has_more: more, next_cursor: more ? encCursor(page[page.length - 1].id) : null, data_updated_at: dataUpdatedAt(db) }
+  // 総件数は最初のページだけ返す（進み具合の表示用。毎回数えると遅いため）
+  if (!after) { where.shift(); args.shift(); meta.total = db.prepare(`SELECT COUNT(*) AS n FROM jobs j ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`).get(...args).n }
+  return { data, meta }
+}
+
 // CSV（Excel で文字化けしないよう UTF-8 BOM 付き）。最大 MAX_CSV 件
 export const MAX_CSV = 5000
 const CSV_COLUMNS = [
@@ -288,6 +348,8 @@ export function handleApiV1(db, pathname, params) {
   try {
     let r
     if (pathname === '/api/v1/jobs') r = apiJobs(db, params)
+    else if (pathname === '/api/v1/jobs/bulk') r = apiJobsBulk(db, params)
+    else if (pathname === '/api/v1/export') r = apiExport(db, params)
     else if (pathname.startsWith('/api/v1/jobs/')) r = apiJob(db, pathname.slice('/api/v1/jobs/'.length), params)
     else if (pathname === '/api/v1/sources') r = apiSources(db)
     else if (pathname === '/api/v1/prefectures') r = apiPrefectures(db, params)

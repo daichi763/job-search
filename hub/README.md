@@ -136,7 +136,7 @@ node --no-warnings bin/status.js
 
 仕様書: **[API.md](./API.md)**
 
-- URL: `http://<VPS>:3000/api/v1/jobs?q=営業&prefecture=東京都&salary_min=400`（webapp が hub-api へ中継）
+- URL: `https://job-search.dissectera.com/api/v1/...`（webapp が hub-api へ中継）。**APIキー必須**（`node hub/bin/api-key.js add --name=サービス名` で発行）。全件の取り込みは `/api/v1/export`、まとめて詳細は `/api/v1/jobs/bulk`。仕様は API.md
 - APIキー: `hub/.env` の `HUB_API_KEYS`（カンマ区切り・未設定なら鍵なし）。設定後 `pm2 restart hub-api`
 - 速度の目安（38万件規模の試験データ）: キーワード検索 0.1〜0.35秒。同じ条件の2ページ目以降は件数を数え直さないので速い
 

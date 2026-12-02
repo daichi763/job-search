@@ -21,6 +21,7 @@ import { openDb } from '../lib/db.js'
 import { config, loadEnv, HUB_DIR } from '../lib/env.js'
 import { searchJobs, getJob, getOverview } from '../lib/search.js'
 import { handleApiV1 } from '../lib/api.js'
+import { createKeyChecker } from '../lib/apikeys.js'
 
 const env = loadEnv()
 const cfg = config()
@@ -36,13 +37,15 @@ if (!LOOPBACK && (!PASS || PASS.length < 8)) {
   process.exit(1)
 }
 const AUTH_REQUIRED = !!PASS
-// 外部向けAPI（/api/v1）のAPIキー（任意）。カンマ区切りで複数可。未設定なら鍵なしで使える
-const API_KEYS = (env.HUB_API_KEYS || '').split(',').map((s) => s.trim()).filter(Boolean)
-const apiKeyOk = (req, url) => {
-  if (!API_KEYS.length) return true
+// 外部向けAPI（/api/v1）のAPIキー。サービスごとに bin/api-key.js で発行する（hub/.env の HUB_API_KEYS も可）
+//   キーが1つも無いときは、誤って全データを公開しないよう /api/v1 をすべて断る（HUB_API_OPEN=1 で鍵なし公開）
+const keyChecker = createKeyChecker({ envKeys: env.HUB_API_KEYS || '', file: env.HUB_API_KEYS_FILE || undefined })
+const API_OPEN = env.HUB_API_OPEN === '1'
+const apiCaller = (req) => {
   const h = req.headers.authorization || ''
   const key = req.headers['x-api-key'] || (h.startsWith('Bearer ') ? h.slice(7) : '')
-  return API_KEYS.some((k) => safeEq(k, key))
+  if (key) return keyChecker.check(key)
+  return API_OPEN ? 'open' : null
 }
 // 簡易の回数制限（同じ接続元から1分あたり HUB_API_RATE 回まで。既定 300）
 const RATE = parseInt(env.HUB_API_RATE || '300', 10)
@@ -98,8 +101,12 @@ const server = http.createServer((req, res) => {
     if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end() }
     if (req.method !== 'GET') return send(res, 405, { error: { code: 'method_not_allowed', message: 'GET のみ使えます' } }, undefined, cors)
     const url = new URL(req.url, 'http://x')
-    if (!apiKeyOk(req, url)) return send(res, 401, { error: { code: 'unauthorized', message: 'APIキーが正しくありません' } }, undefined, cors)
-    const who = req.headers['x-forwarded-for']?.split(',')[0].trim() || ip
+    const caller = apiCaller(req)
+    if (!caller) {
+      const none = !API_OPEN && keyChecker.count() === 0
+      return send(res, 401, { error: { code: 'unauthorized', message: none ? 'APIキーがまだ発行されていません（管理者: node hub/bin/api-key.js add --name=サービス名）' : 'APIキーが無いか、正しくありません（X-API-Key ヘッダーで指定）' } }, undefined, cors)
+    }
+    const who = caller === 'open' ? (req.headers['x-forwarded-for']?.split(',')[0].trim() || ip) : 'key:' + caller
     if (!rateOk(who)) return send(res, 429, { error: { code: 'rate_limited', message: `1分あたり${RATE}回までです` } }, undefined, { ...cors, 'Retry-After': '60' })
     const t0 = performance.now()
     try {
@@ -155,5 +162,5 @@ const server = http.createServer((req, res) => {
   }
 })
 
-server.listen(PORT, HOST, () => console.log(`求人データハブ 検索サーバー: http://${HOST}:${PORT}/  ${LOOPBACK ? '（サーバー内部専用）' : '（外部公開）'} 認証=${AUTH_REQUIRED ? 'あり' : 'なし'}`))
+server.listen(PORT, HOST, () => console.log(`求人データハブ 検索サーバー: http://${HOST}:${PORT}/  ${LOOPBACK ? '（サーバー内部専用）' : '（外部公開）'} 認証=${AUTH_REQUIRED ? 'あり' : 'なし'} APIキー=${keyChecker.count()}件${API_OPEN ? '（鍵なし公開）' : ''}`))
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { server.close(); try { db.close() } catch {}; process.exit(0) })

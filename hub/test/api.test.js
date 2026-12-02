@@ -69,3 +69,41 @@ test('媒体一覧・都道府県・変更履歴', () => {
   c = call(db, '/api/v1/changes', `since=2000-01-01T00:00:00Z&after_id=${c.body.meta.next_after_id}`)
   assert.equal(c.body.data.length, 1); assert.equal(c.body.data[0].type, 'added')
 })
+
+test('まとめて詳細: ids で最大100件・無いIDは not_found に入る', () => {
+  const db = setup()
+  const r = call(db, '/api/v1/jobs/bulk', 'ids=circus:A1,circus:A3,circus:ZZ,circus:A1')
+  assert.equal(r.status, 200)
+  assert.deepEqual(r.body.data.map((j) => j.id), ['circus:A1', 'circus:A3'])
+  assert.equal(r.body.data[0].description, '未経験歓迎')                 // 詳細の項目を含む
+  assert.deepEqual(r.body.meta.not_found, ['circus:ZZ'])
+  assert.equal(r.body.data[0].raw, undefined)
+  assert.equal(call(db, '/api/v1/jobs/bulk', 'ids=circus:A1&include=raw').body.data[0].raw.id, 'A1')
+  assert.equal(call(db, '/api/v1/jobs/bulk', '').status, 400)
+  assert.equal(call(db, '/api/v1/jobs/bulk', 'ids=' + Array.from({ length: 101 }, (_, i) => 'circus:' + i).join(',')).status, 400)
+})
+
+test('全件の取り込み: カーソルで漏れ・重複なく全件を読める', () => {
+  const db = setup()
+  const seen = []
+  let cursor = '', pages = 0, first
+  do {
+    const r = call(db, '/api/v1/export', `limit=2${cursor ? '&cursor=' + cursor : ''}`)
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    if (!pages) first = r.body.meta
+    seen.push(...r.body.data.map((j) => j.id))
+    cursor = r.body.meta.next_cursor
+    pages++
+  } while (cursor && pages < 10)
+  assert.deepEqual(seen.sort(), ['circus:A1', 'circus:A2', 'circus:A3'])
+  assert.equal(pages, 2); assert.equal(first.total, 3); assert.equal(first.has_more, true)
+  // 項目の量
+  assert.equal(call(db, '/api/v1/export', '').body.data[0].description, undefined)
+  assert.equal(call(db, '/api/v1/export', 'fields=full').body.data[0].description, '未経験歓迎')
+  assert.equal(call(db, '/api/v1/export', 'include=raw').body.data[0].raw.id, 'A1')
+  // 条件・誤り
+  assert.equal(call(db, '/api/v1/export', 'changed_since=2999-01-01T00:00:00Z').body.data.length, 0)
+  assert.equal(call(db, '/api/v1/export', 'cursor=xxx').status, 400)
+  assert.equal(call(db, '/api/v1/export', 'limit=5000').status, 400)
+  assert.equal(call(db, '/api/v1/export', 'include=raw&limit=201').status, 400)
+})

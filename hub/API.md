@@ -10,8 +10,9 @@
 | URL | `http://133.167.66.111:3000/api/v1/...`（または `https://job-search.dissectera.com/api/v1/...`） |
 | 方法 | `GET` のみ。データの変更はできない |
 | 形式 | JSON（UTF-8） |
-| 認証 | APIキーを設定した場合は必須。`X-API-Key: <キー>` または `Authorization: Bearer <キー>` |
-| 回数制限 | 同じ接続元から1分あたり300回（超えると `429`。`Retry-After` 秒待つ） |
+| 認証 | **APIキーが必須**。`X-API-Key: <キー>` または `Authorization: Bearer <キー>`。キーは利用するサービスごとに管理者が発行する |
+| 回数制限 | APIキーごとに1分あたり300回（超えると `429`。`Retry-After` 秒待つ） |
+| 日本語の条件 | URLエンコードして送る（例: `q=%E5%96%B6%E6%A5%AD`。`URLSearchParams` などを使えば自動） |
 | 年収・成果報酬額 | **万円**（例: `salary_min=400` → 400万円以上） |
 | 日時 | ISO 8601・UTC（例: `2026-10-15T17:21:00.000Z`） |
 | 求人のID | `媒体:媒体の求人ID`（例: `circus:12345`）。毎晩の更新後も変わらない |
@@ -191,6 +192,98 @@
   "meta": { "has_more": true, "next_after_id": 120445 } }
 ```
 
+## GET /api/v1/jobs/bulk — IDを指定して詳細をまとめて取得
+
+`/api/v1/jobs/{id}` と同じ詳細を、最大100件まとめて返す。変更履歴で知った求人の最新内容を取るときに使う。
+
+| パラメータ | 例 | 内容 |
+|---|---|---|
+| `ids` | `circus:1,jobins:abc` | 求人ID（カンマ区切り・最大100件） |
+| `include` | `raw` | 媒体の元データも含める |
+
+```json
+{ "data": [ { "id": "circus:1", "title": "...", "description": "...", ... } ],
+  "meta": { "requested": 3, "found": 2, "not_found": ["jobins:abc"], "data_updated_at": "..." } }
+```
+`not_found` は削除済みなどで見つからなかったID。
+
+## GET /api/v1/export — 全件の取り込み
+
+自社の別サービスにデータを丸ごとコピーするためのもの。検索（`/api/v1/jobs`）は1万件目までしか取れないが、こちらは**全件**を順番に読める。
+
+| パラメータ | 例 | 内容 |
+|---|---|---|
+| `cursor` | （前回の `meta.next_cursor`） | 続きから読む。最初は付けない |
+| `limit` | `500` | 1回の件数。既定500。上限は項目の量で変わる（下の表） |
+| `fields` | `full` | 仕事内容・応募条件など長い項目も含める（`/api/v1/jobs/{id}` と同じ項目） |
+| `include` | `raw` | 媒体の元データも含める（`fields=full` の内容＋`raw`） |
+| `status` | `open` | `open`＝掲載中（既定）/ `closed` / `all` |
+| `source` | `circus,jobins` | 媒体で絞る |
+| `changed_since` | `2026-12-01T00:00:00+09:00` | この日時以降に追加・変更された求人だけ |
+
+| 項目の量 | 1回の上限 |
+|---|---|
+| 一覧の項目（既定） | 1000件 |
+| `fields=full` | 500件 |
+| `include=raw` | 200件 |
+
+```json
+{ "data": [ ... ],
+  "meta": { "count": 500, "has_more": true, "next_cursor": "djE6MTIzNDU", "total": 384563, "data_updated_at": "..." } }
+```
+- `has_more` が `false`（`next_cursor` が `null`）になるまで、`cursor` を付けて呼び続ける
+- `total`（対象の総件数）は最初の1回目だけ返す（進み具合の表示用）
+- 読んでいる途中で求人が追加・削除されても、漏れや重複は起きない（内部の連番の順に読むため）
+- 毎晩の更新（2:00〜5:00）と重ならない時間に実行するのがおすすめ
+
+---
+
+## 他サービスにデータを取り込む手順（おすすめ）
+
+1. **初回**: `/api/v1/export?fields=full` を最後まで読んで、自社のDBに保存する（求人の `id` を主キーにする）
+2. **毎日**（朝6時以降）: `/api/v1/changes?since=<前回確認した日時>` で変更を取る
+   - `added` / `updated` / `reopened` → `/api/v1/jobs/bulk?ids=...` で最新の内容を取り、上書き保存
+   - `closed` → 掲載終了にする（または消す）
+   - `deleted` → 自社のDBから消す
+   - `has_more` が `true` なら `after_id=<meta.next_after_id>` を付けて続きを取る
+3. 変更履歴は90日分しか残らない。90日以上あいたときや、ずれが心配なときは、1 の全件取り込みをやり直す
+
+### Node.js の例
+```javascript
+const BASE = 'https://job-search.dissectera.com/api/v1'
+const H = { 'X-API-Key': process.env.JOB_API_KEY }
+const get = async (path, params = {}) => {
+  for (let i = 0; i < 5; i++) {
+    const r = await fetch(`${BASE}${path}?${new URLSearchParams(params)}`, { headers: H })
+    if (r.status === 429 || r.status >= 500) { await new Promise((x) => setTimeout(x, 5000 * (i + 1))); continue }
+    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`)
+    return r.json()
+  }
+  throw new Error('リトライしても取得できませんでした')
+}
+
+// 初回: 全件
+let cursor = null
+do {
+  const { data, meta } = await get('/export', { fields: 'full', limit: 500, ...(cursor && { cursor }) })
+  await saveJobs(data)              // 自社DBに保存（id で上書き）
+  cursor = meta.next_cursor
+} while (cursor)
+
+// 毎日: 変更分だけ
+const since = await loadLastChecked()  // 前回の確認日時
+const checkedAt = new Date().toISOString()
+let afterId = 0, more = true
+while (more) {
+  const { data, meta } = await get('/changes', { since, limit: 1000, after_id: afterId })
+  const upd = data.filter((c) => ['added', 'updated', 'reopened'].includes(c.type)).map((c) => c.id)
+  for (let i = 0; i < upd.length; i += 100) await saveJobs((await get('/jobs/bulk', { ids: upd.slice(i, i + 100).join(',') })).data)
+  await removeJobs(data.filter((c) => ['closed', 'deleted'].includes(c.type)).map((c) => c.id))
+  more = meta.has_more; afterId = meta.next_after_id
+}
+await saveLastChecked(checkedAt)
+```
+
 ---
 
 ## 呼び出し例
@@ -212,7 +305,14 @@ const { data, meta } = await res.json()
 - 媒体側の情報量の差：ヒトリンク・ジョビンズは一覧に業種が無いため `industry` が空のことが多い
 
 ## 管理者向け（VPS）
-- APIキーの設定: `hub/.env` に `HUB_API_KEYS=キー1,キー2`（未設定なら誰でも使える）→ `pm2 restart hub-api`
-- キーの作り方: `openssl rand -hex 24`
-- 回数制限: `HUB_API_RATE=300`（1分あたり）
-- ブラウザから直接呼ぶ場合の許可元: `HUB_API_CORS_ORIGIN=https://other-app.example.com`（既定は `*`＝どこからでも）
+- **APIキーの発行**（利用するサービスごとに1つ。キーはこのときだけ表示される）
+  ```bash
+  cd /home/ubuntu/webapp && node hub/bin/api-key.js add --name="転職サービスA"
+  ```
+- 一覧: `node hub/bin/api-key.js list`（キーそのものは表示しない）
+- 停止: `node hub/bin/api-key.js revoke --name="転職サービスA"`（漏れたときなど。すぐに使えなくなる）
+- 発行・停止はすぐ反映される（`pm2 restart` 不要）。保存先は `hub/data/api_keys.json`（キーのハッシュだけを保存）
+- **キーが1つも無いと、APIはすべて `401` を返す**（誤って全データを公開しないため）。どうしても鍵なしで公開する場合だけ `hub/.env` に `HUB_API_OPEN=1`
+- 従来の `hub/.env` の `HUB_API_KEYS=キー1,キー2` も引き続き使える
+- 回数制限: `HUB_API_RATE=300`（1分あたり・キーごと）
+- ブラウザから直接呼ぶ場合の許可元: `HUB_API_CORS_ORIGIN=https://other-app.example.com`（既定は `*`）。キーがブラウザに見えてしまうので、**通常は相手サービスのサーバーから呼ぶ**
